@@ -1,0 +1,15 @@
+# Local development database: docker compose up -d
+services:
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_DB: minnows
+      POSTGRES_USER: minnows
+      POSTGRES_PASSWORD: minnows
+    ports:
+      - "5432:5432"
+    volumes:
+      - minnows-pg:/var/lib/postgresql/data
+
+volumes:
+  minnows-pg:
