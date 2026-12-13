@@ -43,7 +43,7 @@ class ApiTest {
     @BeforeTest
     fun cleanDatabase() {
         TestDatabase.dataSource.connection.use {
-            it.createStatement().execute("TRUNCATE rating_changes, player_ratings, match_results, players")
+            it.createStatement().execute("TRUNCATE sessions, rating_changes, player_ratings, match_results, players")
         }
     }
 
@@ -116,7 +116,7 @@ class ApiTest {
         assertEquals(1216.0, sam.rating, 1e-9) // provisional K=16, one game over expectation
         assertEquals(1184.0, alex.rating, 1e-9)
         assertEquals(12, sam.gamesPlayed)
-        assertEquals(RecordResponse(0, 0, 1, 0, 7, 5), sam.record)
+        assertEquals(RecordResponse(sessionsWon = 1, sessionsLost = 0, sessionsTied = 0, gamesWon = 7, gamesLost = 5), sam.record)
 
         val history: List<RatingPointResponse> = client.get("/players/sam/history") { header("X-Player-Id", "sam") }.body()
         assertEquals(listOf(Triple(result.id, 1200.0, 1216.0)), history.map { Triple(it.matchId, it.before, it.after) })
@@ -205,5 +205,119 @@ class ApiTest {
         }
         assertEquals(HttpStatusCode.BadRequest, badDate.status)
         assertTrue(badDate.bodyAsText().contains("ISO-8601"))
+    }
+
+    // --- Bar sessions -------------------------------------------------------------------
+
+    private suspend fun HttpClient.sessions(player: String): List<SessionResponse> =
+        get("/players/$player/sessions") { header("X-Player-Id", player) }.body()
+
+    private suspend fun HttpClient.awaiting(player: String): List<ResultResponse> =
+        get("/results/awaiting-me") { header("X-Player-Id", player) }.body()
+
+    @Test
+    fun `when both players report the same game it is confirmed automatically`() = apiTest { client ->
+        client.register("alex")
+        val first = client.submit("sam", "alex", 1, 0)
+        assertEquals(HttpStatusCode.Created, first.status)
+
+        // Alex swipes "I lost" for the same game.
+        val second = client.submit("alex", "sam", 0, 1)
+        assertEquals(HttpStatusCode.OK, second.status)
+        val confirmed = second.body<ResultResponse>()
+        assertEquals(ResultStatus.CONFIRMED, confirmed.status)
+        assertEquals(first.body<ResultResponse>().id, confirmed.id)
+
+        assertEquals(emptyList(), client.awaiting("alex"))
+        assertEquals(emptyList(), client.awaiting("sam"))
+        worker.recalculateNow()
+        assertEquals(1, client.standing("sam").gamesPlayed)
+    }
+
+    @Test
+    fun `conflicting reports are left for the players to sort out`() = apiTest { client ->
+        client.register("alex")
+        client.submit("sam", "alex", 1, 0)
+        // Alex also claims the win.
+        assertEquals(HttpStatusCode.Created, client.submit("alex", "sam", 1, 0).status)
+
+        assertEquals(1, client.awaiting("sam").size)
+        assertEquals(1, client.awaiting("alex").size)
+    }
+
+    @Test
+    fun `reports too far apart in time are not matched`() = apiTest { client ->
+        client.register("alex")
+        client.submit("sam", "alex", 1, 0, playedAt = hourAgo.minus(2, ChronoUnit.HOURS))
+        assertEquals(HttpStatusCode.Created, client.submit("alex", "sam", 0, 1, playedAt = hourAgo).status)
+    }
+
+    @Test
+    fun `a night of single games becomes one session for both players`() = apiTest { client ->
+        client.register("alex")
+        val start = Instant.now().minus(2, ChronoUnit.HOURS)
+        // Sam wins, loses, wins. Both swipe every game, Alex a little later each time.
+        listOf(true, false, true).forEachIndexed { i, samWon ->
+            val playedAt = start.plus(15L * i, ChronoUnit.MINUTES)
+            val mine = if (samWon) 1 else 0
+            client.submit("sam", "alex", mine, 1 - mine, playedAt)
+            val alexReport = client.submit("alex", "sam", 1 - mine, mine, playedAt.plus(1, ChronoUnit.MINUTES))
+            assertEquals(ResultStatus.CONFIRMED, alexReport.body<ResultResponse>().status)
+        }
+        worker.recalculateNow()
+
+        val samSession = client.sessions("sam").single()
+        assertEquals("alex", samSession.opponentId)
+        assertEquals(2, samSession.myGames)
+        assertEquals(1, samSession.theirGames)
+        assertEquals("WON", samSession.outcome)
+        assertEquals(3, samSession.games)
+
+        val alexSession = client.sessions("alex").single()
+        assertEquals("sam", alexSession.opponentId)
+        assertEquals("LOST", alexSession.outcome)
+
+        assertEquals(RecordResponse(sessionsWon = 1, sessionsLost = 0, sessionsTied = 0, gamesWon = 2, gamesLost = 1), client.standing("sam").record)
+        assertEquals(RecordResponse(sessionsWon = 0, sessionsLost = 1, sessionsTied = 0, gamesWon = 1, gamesLost = 2), client.standing("alex").record)
+    }
+
+    @Test
+    fun `confirm several at once, all or nothing`() = apiTest { client ->
+        client.register("alex")
+        client.register("jo")
+        val g1 = client.submit("sam", "alex", 1, 0).body<ResultResponse>()
+        val g2 = client.submit("sam", "alex", 0, 1, hourAgo.plus(10, ChronoUnit.MINUTES)).body<ResultResponse>()
+        val joGame = client.submit("sam", "jo", 1, 0).body<ResultResponse>()
+
+        // Alex can't confirm Jo's game, so nothing in the batch is confirmed.
+        val mixed = client.post("/results/confirm") {
+            header("X-Player-Id", "alex")
+            contentType(ContentType.Application.Json)
+            setBody(ResolveResultsRequest(listOf(g1.id, joGame.id)))
+        }
+        assertEquals(HttpStatusCode.Forbidden, mixed.status)
+        assertEquals(2, client.awaiting("alex").size)
+
+        val ok = client.post("/results/confirm") {
+            header("X-Player-Id", "alex")
+            contentType(ContentType.Application.Json)
+            setBody(ResolveResultsRequest(listOf(g1.id, g2.id)))
+        }
+        assertEquals(HttpStatusCode.OK, ok.status)
+        assertEquals(listOf(ResultStatus.CONFIRMED, ResultStatus.CONFIRMED), ok.body<List<ResultResponse>>().map { it.status })
+        assertEquals(emptyList(), client.awaiting("alex"))
+    }
+
+    @Test
+    fun `results carry display names`() = apiTest { client ->
+        client.get("/results/awaiting-me") { header("X-Player-Id", "alex"); header("X-Player-Name", "Alex P") }
+        val result = client.post("/results") {
+            header("X-Player-Id", "sam")
+            header("X-Player-Name", "Sam G")
+            contentType(ContentType.Application.Json)
+            setBody(SubmitResultRequest("alex", 1, 0, hourAgo.toString()))
+        }.body<ResultResponse>()
+        assertEquals("Sam G", result.submittedByName)
+        assertEquals("Alex P", result.opponentName)
     }
 }

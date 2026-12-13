@@ -47,6 +47,10 @@ private val PLAYER_ID = Regex("[A-Za-z0-9_-]{1,64}")
 private const val MAX_GAMES = 99
 private val MAX_CLOCK_SKEW: Duration = Duration.ofMinutes(5)
 
+/** Two reports of one game count as the same game if played this close together. */
+private val REPORT_MATCH_WINDOW: Duration = Duration.ofMinutes(30)
+private const val MAX_BATCH = 50
+
 fun Application.module(db: Db, worker: RatingWorker, authMode: AuthMode) {
     val log = LoggerFactory.getLogger("com.poolminnows.api")
 
@@ -87,7 +91,9 @@ fun Application.module(db: Db, worker: RatingWorker, authMode: AuthMode) {
         get("/health") { call.respondText("ok") }
 
         authenticate(DEV_AUTH) {
-            // Submit a result. It stays PENDING until the opponent confirms it.
+            // Submit a result. It stays PENDING until the opponent confirms it, unless the
+            // opponent already reported the same game: then both reports agree and it's
+            // CONFIRMED on the spot (200 instead of 201).
             post("/results") {
                 val me = call.playerId()
                 val request = call.receive<SubmitResultRequest>()
@@ -112,9 +118,23 @@ fun Application.module(db: Db, worker: RatingWorker, authMode: AuthMode) {
                     if (!Players.exists(conn, request.opponentId)) {
                         throw ApiError(HttpStatusCode.NotFound, "Unknown opponent")
                     }
-                    Results.insert(conn, me, request.opponentId, request.myGames, request.opponentGames, playedAt)
+                    Players.lockPair(conn, me, request.opponentId)
+                    val theirReport = Results.findMatchingReport(
+                        conn, me, request.opponentId, request.myGames, request.opponentGames, playedAt, REPORT_MATCH_WINDOW,
+                    )
+                    if (theirReport != null) {
+                        Results.resolve(conn, UUID.fromString(theirReport.id), ResultStatus.CONFIRMED)
+                        theirReport.copy(status = ResultStatus.CONFIRMED)
+                    } else {
+                        Results.insert(conn, me, request.opponentId, request.myGames, request.opponentGames, playedAt)
+                    }
                 }
-                call.respond(HttpStatusCode.Created, result)
+                if (result.status == ResultStatus.CONFIRMED) {
+                    worker.requestRecalculation()
+                    call.respond(HttpStatusCode.OK, result)
+                } else {
+                    call.respond(HttpStatusCode.Created, result)
+                }
             }
 
             get("/results/awaiting-me") {
@@ -128,13 +148,26 @@ fun Application.module(db: Db, worker: RatingWorker, authMode: AuthMode) {
             }
 
             post("/results/{id}/confirm") {
-                val result = call.resolveAsOpponent(db, ResultStatus.CONFIRMED)
+                val result = call.resolveAsOpponent(db, listOf(call.parameters["id"]), ResultStatus.CONFIRMED).single()
                 worker.requestRecalculation()
                 call.respond(result)
             }
 
             post("/results/{id}/dispute") {
-                call.respond(call.resolveAsOpponent(db, ResultStatus.DISPUTED))
+                call.respond(call.resolveAsOpponent(db, listOf(call.parameters["id"]), ResultStatus.DISPUTED).single())
+            }
+
+            // Several at once, e.g. "Sam reported 3 games: confirm all". All or nothing.
+            post("/results/confirm") {
+                val ids = call.receive<ResolveResultsRequest>().resultIds
+                val results = call.resolveAsOpponent(db, ids, ResultStatus.CONFIRMED)
+                worker.requestRecalculation()
+                call.respond(results)
+            }
+
+            post("/results/dispute") {
+                val ids = call.receive<ResolveResultsRequest>().resultIds
+                call.respond(call.resolveAsOpponent(db, ids, ResultStatus.DISPUTED))
             }
 
             get("/players/{id}") {
@@ -153,6 +186,16 @@ fun Application.module(db: Db, worker: RatingWorker, authMode: AuthMode) {
                 call.respond(history)
             }
 
+            get("/players/{id}/sessions") {
+                val id = call.parameters["id"]!!
+                val limit = call.request.queryParameters["limit"]?.toIntOrNull()?.coerceIn(1, 200) ?: 50
+                val sessions = db.transaction { conn ->
+                    if (!Players.exists(conn, id)) throw ApiError(HttpStatusCode.NotFound, "Unknown player")
+                    Ratings.sessions(conn, id, limit)
+                }
+                call.respond(sessions)
+            }
+
             get("/leaderboard") {
                 val limit = call.request.queryParameters["limit"]?.toIntOrNull()?.coerceIn(1, 200) ?: 50
                 call.respond(db.transaction { Ratings.leaderboard(it, limit) })
@@ -163,21 +206,29 @@ fun Application.module(db: Db, worker: RatingWorker, authMode: AuthMode) {
 
 private fun ApplicationCall.playerId(): String = principal<PlayerPrincipal>()!!.playerId
 
-/** Only the opponent may confirm or dispute, and only while the result is pending. */
-private suspend fun ApplicationCall.resolveAsOpponent(db: Db, status: ResultStatus): ResultResponse {
+/**
+ * Only the opponent may confirm or dispute, and only while a result is pending.
+ * With several ids, every one must pass or none are changed.
+ */
+private suspend fun ApplicationCall.resolveAsOpponent(db: Db, rawIds: List<String?>, status: ResultStatus): List<ResultResponse> {
     val me = playerId()
-    val id = parameters["id"]?.let { runCatching { UUID.fromString(it) }.getOrNull() }
-        ?: throw ApiError(HttpStatusCode.NotFound, "Unknown result")
+    if (rawIds.isEmpty()) throw ApiError(HttpStatusCode.BadRequest, "No results given")
+    if (rawIds.size > MAX_BATCH) throw ApiError(HttpStatusCode.BadRequest, "At most $MAX_BATCH results at once")
+    val ids = rawIds.map { raw ->
+        raw?.let { runCatching { UUID.fromString(it) }.getOrNull() } ?: throw ApiError(HttpStatusCode.NotFound, "Unknown result")
+    }.distinct()
 
     return db.transaction { conn ->
-        val result = Results.findForUpdate(conn, id) ?: throw ApiError(HttpStatusCode.NotFound, "Unknown result")
-        if (result.opponent != me) {
-            throw ApiError(HttpStatusCode.Forbidden, "Only the opponent can confirm or dispute a result")
+        ids.map { id ->
+            val result = Results.findForUpdate(conn, id) ?: throw ApiError(HttpStatusCode.NotFound, "Unknown result")
+            if (result.opponent != me) {
+                throw ApiError(HttpStatusCode.Forbidden, "Only the opponent can confirm or dispute a result")
+            }
+            if (result.status != ResultStatus.PENDING) {
+                throw ApiError(HttpStatusCode.Conflict, "Result is already ${result.status.name.lowercase()}")
+            }
+            Results.resolve(conn, id, status)
+            result.copy(status = status)
         }
-        if (result.status != ResultStatus.PENDING) {
-            throw ApiError(HttpStatusCode.Conflict, "Result is already ${result.status.name.lowercase()}")
-        }
-        Results.resolve(conn, id, status)
-        result.copy(status = status)
     }
 }
