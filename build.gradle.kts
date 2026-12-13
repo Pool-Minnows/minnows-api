@@ -46,3 +46,11 @@ application {
 tasks.test {
     useJUnitPlatform()
 }
+
+// API + embedded Postgres, for local development with no database setup.
+tasks.register<JavaExec>("runDev") {
+    group = "application"
+    description = "Runs the API with dev auth against a throwaway embedded Postgres."
+    classpath = sourceSets["test"].runtimeClasspath
+    mainClass = "com.poolminnows.api.DevServerKt"
+}

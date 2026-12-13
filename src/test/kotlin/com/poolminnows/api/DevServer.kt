@@ -1,0 +1,24 @@
+package com.poolminnows.api
+
+import io.ktor.server.engine.embeddedServer
+import io.ktor.server.netty.Netty
+import io.zonky.test.db.postgres.embedded.EmbeddedPostgres
+
+/**
+ * Runs the API against a throwaway embedded Postgres: no Docker or database
+ * setup needed. Data is lost when it stops. Start with `./gradlew runDev`.
+ */
+fun main() {
+    val postgres = EmbeddedPostgres.start()
+    val dataSource = postgres.postgresDatabase
+    migrate(dataSource)
+    val db = Db(dataSource)
+    val worker = RatingWorker(db)
+    val port = System.getenv("PORT")?.toInt() ?: 8080
+
+    println("minnows-api dev server on http://localhost:$port (embedded Postgres, AUTH_MODE=dev)")
+    embeddedServer(Netty, port = port) {
+        module(db, worker, AuthMode.DEV)
+        worker.start(this)
+    }.start(wait = true)
+}

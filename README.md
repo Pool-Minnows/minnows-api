@@ -27,6 +27,7 @@ Minnows/
 ```
 docker compose up -d          # Postgres on localhost:5432
 AUTH_MODE=dev ./gradlew run   # API on localhost:8080
+./gradlew runDev              # or: API with a throwaway embedded Postgres, no setup
 ./gradlew test                # uses an embedded Postgres, no Docker needed
 ```
 
