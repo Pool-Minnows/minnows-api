@@ -1,0 +1,57 @@
+# Builds the API and publishes ghcr.io/pool-minnows/minnows-api:<branch>.
+# The cluster on talos watches the tag it runs and redeploys when it changes.
+name: Image
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, sessions]
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: minnows-api
+
+      # The API builds against the rating-engine checkout next to it (see settings.gradle.kts).
+      # Use the rating-engine branch with the same name, or main if there is none.
+      - name: Check out rating-engine
+        run: |
+          branch="${GITHUB_REF_NAME}"
+          url=https://github.com/${GITHUB_REPOSITORY_OWNER}/rating-engine.git
+          git ls-remote --exit-code --heads "$url" "$branch" >/dev/null || branch=main
+          echo "rating-engine branch: $branch"
+          git clone --depth 1 --branch "$branch" "$url" rating-engine
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Test and build
+        working-directory: minnows-api
+        run: ./gradlew test installDist --console=plain
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push
+        working-directory: minnows-api
+        run: |
+          image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/minnows-api
+          docker build \
+            --label org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY} \
+            --label org.opencontainers.image.revision=${GITHUB_SHA} \
+            -t "$image:${GITHUB_REF_NAME}" -t "$image:sha-${GITHUB_SHA::7}" .
+          docker push --all-tags "$image"
