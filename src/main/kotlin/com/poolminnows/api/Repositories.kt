@@ -298,6 +298,8 @@ object Ratings {
                    CASE WHEN s.player_a = ? THEN s.player_b ELSE s.player_a END AS opponent_id,
                    CASE WHEN s.player_a = ? THEN s.games_a ELSE s.games_b END AS my_games,
                    CASE WHEN s.player_a = ? THEN s.games_b ELSE s.games_a END AS their_games,
+                   COALESCE((SELECT SUM(rc.after - rc.before) FROM rating_changes rc
+                             WHERE rc.player_id = ? AND rc.match_id = ANY (s.result_ids)), 0) AS rating_change,
                    o.display_name AS opponent_name
             FROM sessions s
             JOIN players o ON o.id = CASE WHEN s.player_a = ? THEN s.player_b ELSE s.player_a END
@@ -306,8 +308,8 @@ object Ratings {
             LIMIT ?
             """,
         ).use {
-            for (i in 1..6) it.setString(i, playerId)
-            it.setInt(7, limit)
+            for (i in 1..7) it.setString(i, playerId)
+            it.setInt(8, limit)
             it.executeQuery().use { rs ->
                 buildList {
                     while (rs.next()) {
@@ -328,6 +330,7 @@ object Ratings {
                                 startedAt = rs.getTimestamp("started_at").toInstant().toString(),
                                 endedAt = rs.getTimestamp("ended_at").toInstant().toString(),
                                 games = mine + theirs,
+                                ratingChange = rs.getDouble("rating_change"),
                             ),
                         )
                     }

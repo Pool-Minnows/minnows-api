@@ -63,5 +63,5 @@ All except `/health` need authentication.
 | POST | `/results/dispute` | Dispute several, all or nothing |
 | GET | `/players/{id}` | Rating, games played and record |
 | GET | `/players/{id}/history` | Rating before/after each confirmed result |
-| GET | `/players/{id}/sessions` | Sessions, newest first, from that player's side |
+| GET | `/players/{id}/sessions` | Sessions, newest first, from that player's side, with the session's `ratingChange` |
 | GET | `/leaderboard?limit=50` | Rated players, highest first |

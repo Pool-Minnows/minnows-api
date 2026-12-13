@@ -277,6 +277,12 @@ class ApiTest {
         assertEquals("sam", alexSession.opponentId)
         assertEquals("LOST", alexSession.outcome)
 
+        // The session's rating change is the sum of its games' changes, and zero-sum between the two.
+        val samHistory = client.get("/players/sam/history") { header("X-Player-Id", "sam") }.body<List<RatingPointResponse>>()
+        assertEquals(samHistory.sumOf { it.after - it.before }, samSession.ratingChange, 1e-9)
+        assertTrue(samSession.ratingChange > 0)
+        assertEquals(-samSession.ratingChange, alexSession.ratingChange, 1e-9)
+
         assertEquals(RecordResponse(sessionsWon = 1, sessionsLost = 0, sessionsTied = 0, gamesWon = 2, gamesLost = 1), client.standing("sam").record)
         assertEquals(RecordResponse(sessionsWon = 0, sessionsLost = 1, sessionsTied = 0, gamesWon = 1, gamesLost = 2), client.standing("alex").record)
     }
