@@ -80,3 +80,11 @@ All except `/health`, `/auth/signup` and `/auth/login` need authentication.
 | GET | `/players/{id}/history` | Rating before/after each confirmed result |
 | GET | `/players/{id}/sessions` | Sessions, newest first, from that player's side, with the session's `ratingChange` |
 | GET | `/leaderboard?limit=50` | Rated players, highest first |
+
+## CI
+
+`.github/workflows/ci.yml` runs the tests on every pull request (against the rating-engine
+branch of the same name, or `main`). `test` must pass to merge to `main`. A push to `main`
+then publishes `ghcr.io/pool-minnows/minnows-api:main`, and talos deploys it within
+5 minutes (`minnows/auto-deploy.yaml` in homelab-k8s). Database migrations run when the
+new server starts.
