@@ -7,6 +7,7 @@ flyway = "13.14.0"
 postgresql = "42.7.15"
 logback = "1.6.8"
 embedded-postgres = "2.2.3"
+bouncycastle = "1.87"
 
 [libraries]
 rating-engine = { module = "com.poolminnows:rating-engine", version = "0.1.0" }
@@ -25,6 +26,7 @@ flyway-core = { module = "org.flywaydb:flyway-core", version.ref = "flyway" }
 flyway-postgresql = { module = "org.flywaydb:flyway-database-postgresql", version.ref = "flyway" }
 postgresql = { module = "org.postgresql:postgresql", version.ref = "postgresql" }
 logback = { module = "ch.qos.logback:logback-classic", version.ref = "logback" }
+bouncycastle = { module = "org.bouncycastle:bcprov-jdk18on", version.ref = "bouncycastle" }
 embedded-postgres = { module = "io.zonky.test:embedded-postgres", version.ref = "embedded-postgres" }
 
 [plugins]

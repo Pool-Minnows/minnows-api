@@ -1,0 +1,81 @@
+# Runs the tests on every pull request and on main. "test" is a required check for merging to main.
+# On main it also publishes ghcr.io/pool-minnows/minnows-api:main, which talos deploys within
+# 5 minutes (homelab-k8s: minnows/auto-deploy.yaml).
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: minnows-api
+
+      # The API builds against the rating-engine checkout next to it (see settings.gradle.kts).
+      # Use the rating-engine branch named like this one (a PR's head branch), or main.
+      - name: Check out rating-engine
+        run: |
+          branch="${GITHUB_HEAD_REF:-$GITHUB_REF_NAME}"
+          url=https://github.com/${GITHUB_REPOSITORY_OWNER}/rating-engine.git
+          git ls-remote --exit-code --heads "$url" "$branch" >/dev/null || branch=main
+          echo "rating-engine branch: $branch"
+          git clone --depth 1 --branch "$branch" "$url" rating-engine
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - uses: gradle/actions/setup-gradle@v6
+
+      - name: Test and build
+        working-directory: minnows-api
+        run: |
+          set -o pipefail
+          ./gradlew test installDist --console=plain 2>&1 | tee gradle.log
+
+      # Job logs need a GitHub login to read; annotations are public.
+      - name: Report build errors
+        if: failure()
+        working-directory: minnows-api
+        run: |
+          grep -E 'FAILED|Exception|^e: ' gradle.log | head -20 | while IFS= read -r line; do echo "::error title=build::$line"; done
+          for f in build/test-results/test/*.xml; do
+            [ -f "$f" ] && grep -A3 '<failure' "$f" | head -8 | tr '\n' ' ' | sed 's/^/::error title=test::/' && echo
+          done
+          echo "::error title=tail::$(tail -30 gradle.log | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')"
+
+      # Deploy: only for main, and only once the tests above passed.
+      - name: Log in to GHCR
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Publish image
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        working-directory: minnows-api
+        run: |
+          image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/minnows-api
+          docker build \
+            --label org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY} \
+            --label org.opencontainers.image.revision=${GITHUB_SHA} \
+            -t "$image:main" -t "$image:sha-${GITHUB_SHA::7}" .
+          docker push --all-tags "$image"

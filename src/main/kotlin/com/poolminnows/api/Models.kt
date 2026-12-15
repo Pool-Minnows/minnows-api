@@ -24,21 +24,42 @@ data class SubmitResultRequest(
 data class ResultResponse(
     val id: String,
     val submittedBy: String,
+    val submittedByName: String,
     val opponent: String,
+    val opponentName: String,
     val submitterGames: Int,
     val opponentGames: Int,
     val playedAt: String,
     val status: ResultStatus,
 )
 
+/** Confirm or dispute several results at once, e.g. a whole night against one opponent. */
+@Serializable
+data class ResolveResultsRequest(val resultIds: List<String>)
+
 @Serializable
 data class RecordResponse(
-    val singleGamesWon: Int,
-    val singleGamesLost: Int,
-    val matchesWon: Int,
-    val matchesLost: Int,
+    val sessionsWon: Int,
+    val sessionsLost: Int,
+    val sessionsTied: Int,
     val gamesWon: Int,
     val gamesLost: Int,
+)
+
+/** A run of games against one opponent, from the requesting player's side. */
+@Serializable
+data class SessionResponse(
+    val id: String,
+    val opponentId: String,
+    val opponentName: String,
+    val myGames: Int,
+    val theirGames: Int,
+    val outcome: String,
+    val startedAt: String,
+    val endedAt: String,
+    val games: Int,
+    /** How much this player's rating moved over the session's games. */
+    val ratingChange: Double = 0.0,
 )
 
 @Serializable
@@ -57,3 +78,22 @@ data class RatingPointResponse(
     val before: Double,
     val after: Double,
 )
+
+@Serializable
+data class SignupRequest(val username: String, val password: String, val displayName: String? = null)
+
+@Serializable
+data class LoginRequest(val username: String, val password: String)
+
+/** A new login: the app keeps [token] and sends it as `Authorization: Bearer <token>`. */
+@Serializable
+data class AuthResponse(val token: String, val playerId: String, val displayName: String)
+
+@Serializable
+data class ProfileResponse(val playerId: String, val displayName: String)
+
+@Serializable
+data class UpdateProfileRequest(val displayName: String)
+
+@Serializable
+data class ChangePasswordRequest(val currentPassword: String, val newPassword: String)

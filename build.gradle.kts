@@ -28,6 +28,7 @@ dependencies {
     implementation(libs.flyway.postgresql)
     implementation(libs.postgresql)
     implementation(libs.logback)
+    implementation(libs.bouncycastle) // Argon2id password hashing
 
     testImplementation(kotlin("test"))
     testImplementation(libs.ktor.server.test.host)

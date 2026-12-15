@@ -7,9 +7,12 @@ data class DatabaseConfig(
 )
 
 enum class AuthMode {
+    /** Username + password accounts; requests carry a login token. */
+    PASSWORD,
+
     /**
-     * Trusts an `X-Player-Id` header. For local development and tests only:
-     * anyone can claim to be anyone.
+     * Everything in [PASSWORD], plus it trusts an `X-Player-Id` header. For local
+     * development and tests only: anyone can claim to be anyone.
      */
     DEV,
 }
@@ -22,9 +25,9 @@ data class AppConfig(
     companion object {
         fun fromEnv(env: Map<String, String> = System.getenv()): AppConfig {
             val authMode = when (val mode = env["AUTH_MODE"]) {
+                null, "password" -> AuthMode.PASSWORD
                 "dev" -> AuthMode.DEV
-                // Real login is not built yet. Refuse to start rather than run unprotected.
-                else -> error("AUTH_MODE=$mode is not supported. Only AUTH_MODE=dev exists until real login is built.")
+                else -> error("AUTH_MODE=$mode is not supported: use password (the default) or dev")
             }
             return AppConfig(
                 port = env["PORT"]?.toInt() ?: 8080,
