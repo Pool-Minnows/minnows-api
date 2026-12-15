@@ -18,7 +18,6 @@ import io.ktor.http.contentType
 import io.ktor.serialization.kotlinx.json.json
 import io.ktor.server.testing.ApplicationTestBuilder
 import io.ktor.server.testing.testApplication
-import io.zonky.test.db.postgres.embedded.EmbeddedPostgres
 import java.time.Instant
 import java.time.temporal.ChronoUnit
 import kotlin.test.BeforeTest
@@ -26,12 +25,6 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
-/** One embedded Postgres for the whole test run, migrated once. */
-private object TestDatabase {
-    val dataSource by lazy {
-        EmbeddedPostgres.start().postgresDatabase.also { migrate(it) }
-    }
-}
 
 class ApiTest {
 
@@ -42,9 +35,7 @@ class ApiTest {
 
     @BeforeTest
     fun cleanDatabase() {
-        TestDatabase.dataSource.connection.use {
-            it.createStatement().execute("TRUNCATE sessions, rating_changes, player_ratings, match_results, players")
-        }
+        TestDatabase.clean()
     }
 
     private fun apiTest(block: suspend ApplicationTestBuilder.(HttpClient) -> Unit) = testApplication {

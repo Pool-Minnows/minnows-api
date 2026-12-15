@@ -34,7 +34,7 @@ Minnows/
 
 ```
 docker compose up -d          # Postgres on localhost:5432
-AUTH_MODE=dev ./gradlew run   # API on localhost:8080
+./gradlew run                 # API on localhost:8080
 ./gradlew runDev              # or: API with a throwaway embedded Postgres, no setup
 ./gradlew test                # uses an embedded Postgres, no Docker needed
 ```
@@ -43,17 +43,32 @@ Configuration (environment variables): `PORT`, `DATABASE_URL`, `DATABASE_USER`, 
 
 ## Authentication
 
-Real login is not built yet. `AUTH_MODE=dev` trusts an `X-Player-Id` header (and optional `X-Player-Name`),
-creating the player on first use. **Anyone can claim to be anyone**, so this mode is for development only;
-the server refuses to start without it until real auth exists.
+Username and password. The username is the player id: 3–32 lowercase letters, numbers, `-` or `_`
+(input is lowercased, so `Sam` and `sam` are the same account). Passwords are 8–128 characters and stored
+as Argon2id hashes.
+
+Signing up or logging in returns a token; send it as `Authorization: Bearer <token>`. Tokens are random,
+stored only as SHA-256 hashes, and expire after 180 days without use. Logging out revokes that token;
+changing the password revokes all the player's other tokens. After 10 wrong passwords in 15 minutes a
+username is locked for the rest of that window (in memory, per server).
+
+`AUTH_MODE=password` is the default. `AUTH_MODE=dev` (used by `runDev` and the tests) also trusts an
+`X-Player-Id` header (and optional `X-Player-Name`), creating the player on first use. **Anyone can claim
+to be anyone** with it, so never use it on a reachable server.
 
 ## Endpoints
 
-All except `/health` need authentication.
+All except `/health`, `/auth/signup` and `/auth/login` need authentication.
 
 | Method | Path | |
 |---|---|---|
 | GET | `/health` | Liveness check |
+| POST | `/auth/signup` | `{username, password, displayName?}` → 201 `{token, playerId, displayName}`; 409 if taken |
+| POST | `/auth/login` | `{username, password}` → `{token, playerId, displayName}`; 401 if wrong, 429 if locked |
+| POST | `/auth/logout` | Revokes the token used |
+| GET | `/me` | `{playerId, displayName}` |
+| PUT | `/me` | Change the display name: `{displayName}` (at most 40 characters) |
+| POST | `/me/password` | `{currentPassword, newPassword}`; logs out other devices |
 | POST | `/results` | Submit `{opponentId, myGames, opponentGames, playedAt}` (ISO-8601). A single game is `1`–`0`. 201 if pending, 200 if it matched the opponent's report |
 | GET | `/results/awaiting-me` | Pending results you need to confirm or dispute |
 | GET | `/results/submitted` | Pending results you submitted |

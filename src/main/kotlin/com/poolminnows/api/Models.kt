@@ -78,3 +78,22 @@ data class RatingPointResponse(
     val before: Double,
     val after: Double,
 )
+
+@Serializable
+data class SignupRequest(val username: String, val password: String, val displayName: String? = null)
+
+@Serializable
+data class LoginRequest(val username: String, val password: String)
+
+/** A new login: the app keeps [token] and sends it as `Authorization: Bearer <token>`. */
+@Serializable
+data class AuthResponse(val token: String, val playerId: String, val displayName: String)
+
+@Serializable
+data class ProfileResponse(val playerId: String, val displayName: String)
+
+@Serializable
+data class UpdateProfileRequest(val displayName: String)
+
+@Serializable
+data class ChangePasswordRequest(val currentPassword: String, val newPassword: String)

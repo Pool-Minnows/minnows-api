@@ -20,6 +20,9 @@ import io.ktor.server.response.respond
 import io.ktor.server.response.respondText
 import io.ktor.server.routing.get
 import io.ktor.server.routing.post
+import io.ktor.server.routing.put
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import io.ktor.server.routing.routing
 import org.slf4j.LoggerFactory
 import java.time.Duration
@@ -40,9 +43,10 @@ fun main() {
     }.start(wait = true)
 }
 
-data class PlayerPrincipal(val playerId: String)
+/** The logged-in player, and the token they used (null with dev auth). */
+data class PlayerPrincipal(val playerId: String, val token: String? = null)
 
-private const val DEV_AUTH = "dev"
+private const val PLAYER_AUTH = "player"
 private val PLAYER_ID = Regex("[A-Za-z0-9_-]{1,64}")
 private const val MAX_GAMES = 99
 private val MAX_CLOCK_SKEW: Duration = Duration.ofMinutes(5)
@@ -51,7 +55,7 @@ private val MAX_CLOCK_SKEW: Duration = Duration.ofMinutes(5)
 private val REPORT_MATCH_WINDOW: Duration = Duration.ofMinutes(30)
 private const val MAX_BATCH = 50
 
-fun Application.module(db: Db, worker: RatingWorker, authMode: AuthMode) {
+fun Application.module(db: Db, worker: RatingWorker, authMode: AuthMode, throttle: LoginThrottle = LoginThrottle()) {
     val log = LoggerFactory.getLogger("com.poolminnows.api")
 
     install(CallLogging)
@@ -68,20 +72,28 @@ fun Application.module(db: Db, worker: RatingWorker, authMode: AuthMode) {
     }
 
     install(Authentication) {
-        when (authMode) {
-            AuthMode.DEV -> provider(DEV_AUTH) {
-                authenticate { context ->
-                    val id = context.call.request.headers["X-Player-Id"]
-                    if (id == null || !PLAYER_ID.matches(id)) {
-                        context.challenge(DEV_AUTH, AuthenticationFailedCause.NoCredentials) { challenge, call ->
-                            call.respond(HttpStatusCode.Unauthorized, ErrorResponse("Missing or invalid X-Player-Id"))
-                            challenge.complete()
-                        }
-                        return@authenticate
+        provider(PLAYER_AUTH) {
+            authenticate { context ->
+                val call = context.call
+                val bearer = call.request.headers["Authorization"]
+                    ?.takeIf { it.startsWith("Bearer ", ignoreCase = true) }
+                    ?.substring(7)?.trim()
+                val principal = when {
+                    bearer != null -> db.transaction { Tokens.playerFor(it, bearer) }?.let { PlayerPrincipal(it, bearer) }
+                    authMode == AuthMode.DEV -> call.request.headers["X-Player-Id"]?.takeIf { PLAYER_ID.matches(it) }?.let { id ->
+                        val name = call.request.headers["X-Player-Name"]?.take(64) ?: id
+                        db.transaction { Players.upsert(it, id, name) }
+                        PlayerPrincipal(id)
                     }
-                    val name = context.call.request.headers["X-Player-Name"]?.take(64) ?: id
-                    db.transaction { Players.upsert(it, id, name) }
-                    context.principal(PlayerPrincipal(id))
+                    else -> null
+                }
+                if (principal == null) {
+                    context.challenge(PLAYER_AUTH, AuthenticationFailedCause.InvalidCredentials) { challenge, c ->
+                        c.respond(HttpStatusCode.Unauthorized, ErrorResponse("Not logged in"))
+                        challenge.complete()
+                    }
+                } else {
+                    context.principal(principal)
                 }
             }
         }
@@ -90,7 +102,83 @@ fun Application.module(db: Db, worker: RatingWorker, authMode: AuthMode) {
     routing {
         get("/health") { call.respondText("ok") }
 
-        authenticate(DEV_AUTH) {
+        post("/auth/signup") {
+            val request = call.receive<SignupRequest>()
+            val username = normalizeUsername(request.username)
+            if (!USERNAME.matches(username)) {
+                throw ApiError(HttpStatusCode.BadRequest, "Username must be 3-32 letters, numbers, - or _")
+            }
+            checkPasswordRules(request.password)
+            val displayName = validDisplayName(request.displayName, fallback = username)
+            val hash = withContext(Dispatchers.Default) { Passwords.hash(request.password) }
+            val token = db.transaction { conn ->
+                if (!Players.insert(conn, username, displayName)) {
+                    throw ApiError(HttpStatusCode.Conflict, "That username is taken")
+                }
+                Accounts.create(conn, username, hash)
+                Tokens.create(conn, username)
+            }
+            call.respond(HttpStatusCode.Created, AuthResponse(token, username, displayName))
+        }
+
+        post("/auth/login") {
+            val request = call.receive<LoginRequest>()
+            val username = normalizeUsername(request.username)
+            if (throttle.isLocked(username)) {
+                throw ApiError(HttpStatusCode.TooManyRequests, "Too many wrong passwords. Try again in 15 minutes.")
+            }
+            val stored = db.transaction { Accounts.passwordHash(it, username) }
+            val ok = withContext(Dispatchers.Default) {
+                // Check against a decoy for unknown usernames so the response time doesn't reveal which exist.
+                Passwords.verify(request.password.take(MAX_PASSWORD), stored ?: Passwords.decoy) && stored != null
+            }
+            if (!ok) {
+                throttle.recordFailure(username)
+                throw ApiError(HttpStatusCode.Unauthorized, "Wrong username or password")
+            }
+            throttle.clear(username)
+            val response = db.transaction { conn ->
+                AuthResponse(Tokens.create(conn, username), username, Players.displayName(conn, username)!!)
+            }
+            call.respond(response)
+        }
+
+        authenticate(PLAYER_AUTH) {
+            post("/auth/logout") {
+                call.principal<PlayerPrincipal>()!!.token?.let { token -> db.transaction { Tokens.revoke(it, token) } }
+                call.respond(HttpStatusCode.NoContent)
+            }
+
+            get("/me") {
+                val me = call.playerId()
+                call.respond(ProfileResponse(me, db.transaction { Players.displayName(it, me) }!!))
+            }
+
+            put("/me") {
+                val me = call.playerId()
+                val displayName = validDisplayName(call.receive<UpdateProfileRequest>().displayName, fallback = me)
+                db.transaction { Players.setDisplayName(it, me, displayName) }
+                call.respond(ProfileResponse(me, displayName))
+            }
+
+            // Logs out every other device, so a changed password locks out whoever knew the old one.
+            post("/me/password") {
+                val principal = call.principal<PlayerPrincipal>()!!
+                val token = principal.token ?: throw ApiError(HttpStatusCode.BadRequest, "Log in with a password first")
+                val request = call.receive<ChangePasswordRequest>()
+                checkPasswordRules(request.newPassword)
+                val stored = db.transaction { Accounts.passwordHash(it, principal.playerId) }
+                    ?: throw ApiError(HttpStatusCode.BadRequest, "This player has no password")
+                val ok = withContext(Dispatchers.Default) { Passwords.verify(request.currentPassword.take(MAX_PASSWORD), stored) }
+                if (!ok) throw ApiError(HttpStatusCode.Forbidden, "Current password is wrong")
+                val hash = withContext(Dispatchers.Default) { Passwords.hash(request.newPassword) }
+                db.transaction { conn ->
+                    Accounts.setPassword(conn, principal.playerId, hash)
+                    Tokens.revokeOthers(conn, principal.playerId, token)
+                }
+                call.respond(HttpStatusCode.NoContent)
+            }
+
             // Submit a result. It stays PENDING until the opponent confirms it, unless the
             // opponent already reported the same game: then both reports agree and it's
             // CONFIRMED on the spot (200 instead of 201).

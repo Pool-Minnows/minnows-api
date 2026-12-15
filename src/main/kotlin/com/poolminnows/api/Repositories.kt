@@ -25,6 +25,28 @@ object Players {
         }
     }
 
+    /** Creates a player; false if the id is already taken. */
+    fun insert(conn: Connection, id: String, displayName: String): Boolean =
+        conn.prepareStatement("INSERT INTO players (id, display_name) VALUES (?, ?) ON CONFLICT (id) DO NOTHING").use {
+            it.setString(1, id)
+            it.setString(2, displayName)
+            it.executeUpdate() == 1
+        }
+
+    fun displayName(conn: Connection, id: String): String? =
+        conn.prepareStatement("SELECT display_name FROM players WHERE id = ?").use {
+            it.setString(1, id)
+            it.executeQuery().use { rs -> if (rs.next()) rs.getString(1) else null }
+        }
+
+    fun setDisplayName(conn: Connection, id: String, displayName: String) {
+        conn.prepareStatement("UPDATE players SET display_name = ? WHERE id = ?").use {
+            it.setString(1, displayName)
+            it.setString(2, id)
+            it.executeUpdate()
+        }
+    }
+
     fun exists(conn: Connection, id: String): Boolean =
         conn.prepareStatement("SELECT 1 FROM players WHERE id = ?").use {
             it.setString(1, id)
