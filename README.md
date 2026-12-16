@@ -39,7 +39,9 @@ docker compose up -d          # Postgres on localhost:5432
 ./gradlew test                # uses an embedded Postgres, no Docker needed
 ```
 
-Configuration (environment variables): `PORT`, `DATABASE_URL`, `DATABASE_USER`, `DATABASE_PASSWORD`, `AUTH_MODE`.
+Configuration (environment variables): `PORT`, `DATABASE_URL`, `DATABASE_USER`, `DATABASE_PASSWORD`, `AUTH_MODE`,
+and for password reset emails `MAIL_PROVIDER` (`resend`, `log` or `none`, the default), `RESEND_API_KEY` and
+`MAIL_FROM` (e.g. `Minnows <noreply@brgdev.xyz>`). `runDev` uses `log`: reset codes are printed in the server log.
 
 ## Authentication
 
@@ -52,21 +54,33 @@ stored only as SHA-256 hashes, and expire after 180 days without use. Logging ou
 changing the password revokes all the player's other tokens. After 10 wrong passwords in 15 minutes a
 username is locked for the rest of that window (in memory, per server).
 
+### Password reset
+
+Players can add an email address, at sign-up or later (changing it needs the password). It's optional, not
+unique and not verified: it's only where reset codes go. `POST /auth/reset` emails a 6-digit code that's valid
+for 15 minutes and 5 tries; asking again replaces it. The answer is the same whether or not the account exists
+or has an email, and the email is sent in the background so timing doesn't tell either. At most 3 requests per
+username per hour (in memory). Using the code sets the new password, logs out every device and logs this one in.
+Without a mail provider, `/auth/reset` answers 503.
+
 `AUTH_MODE=password` is the default. `AUTH_MODE=dev` (used by `runDev` and the tests) also trusts an
 `X-Player-Id` header (and optional `X-Player-Name`), creating the player on first use. **Anyone can claim
 to be anyone** with it, so never use it on a reachable server.
 
 ## Endpoints
 
-All except `/health`, `/auth/signup` and `/auth/login` need authentication.
+All except `/health`, `/auth/signup`, `/auth/login` and `/auth/reset*` need authentication.
 
 | Method | Path | |
 |---|---|---|
 | GET | `/health` | Liveness check |
-| POST | `/auth/signup` | `{username, password, displayName?}` → 201 `{token, playerId, displayName}`; 409 if taken |
+| POST | `/auth/signup` | `{username, password, displayName?, email?}` → 201 `{token, playerId, displayName}`; 409 if taken |
 | POST | `/auth/login` | `{username, password}` → `{token, playerId, displayName}`; 401 if wrong, 429 if locked |
+| POST | `/auth/reset` | `{username}` → 202; emails a code if the account has an email. 429 if asked too often, 503 if mail isn't set up |
+| POST | `/auth/reset/confirm` | `{username, code, newPassword}` → `{token, playerId, displayName}`; 400 if the code is wrong or expired |
 | POST | `/auth/logout` | Revokes the token used |
-| GET | `/me` | `{playerId, displayName}` |
+| GET | `/me` | `{playerId, displayName, email}` |
+| PUT | `/me/email` | `{email, currentPassword}`; a blank or null email removes it |
 | PUT | `/me` | Change the display name: `{displayName}` (at most 40 characters) |
 | POST | `/me/password` | `{currentPassword, newPassword}`; logs out other devices |
 | POST | `/results` | Submit `{opponentId, myGames, opponentGames, playedAt}` (ISO-8601). A single game is `1`–`0`. 201 if pending, 200 if it matched the opponent's report |

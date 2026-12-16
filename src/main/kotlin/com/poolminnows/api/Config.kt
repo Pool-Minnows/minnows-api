@@ -21,6 +21,8 @@ data class AppConfig(
     val port: Int,
     val database: DatabaseConfig,
     val authMode: AuthMode,
+    /** Where password reset codes are sent from; null turns password reset off. */
+    val mailer: Mailer?,
 ) {
     companion object {
         fun fromEnv(env: Map<String, String> = System.getenv()): AppConfig {
@@ -28,6 +30,15 @@ data class AppConfig(
                 null, "password" -> AuthMode.PASSWORD
                 "dev" -> AuthMode.DEV
                 else -> error("AUTH_MODE=$mode is not supported: use password (the default) or dev")
+            }
+            val mailer = when (val provider = env["MAIL_PROVIDER"]) {
+                null, "", "none" -> null
+                "resend" -> ResendMailer(
+                    apiKey = env["RESEND_API_KEY"] ?: error("MAIL_PROVIDER=resend needs RESEND_API_KEY"),
+                    from = env["MAIL_FROM"] ?: error("MAIL_PROVIDER=resend needs MAIL_FROM, e.g. Minnows <noreply@example.com>"),
+                )
+                "log" -> LogMailer()
+                else -> error("MAIL_PROVIDER=$provider is not supported: use resend, log or none")
             }
             return AppConfig(
                 port = env["PORT"]?.toInt() ?: 8080,
@@ -37,6 +48,7 @@ data class AppConfig(
                     password = env["DATABASE_PASSWORD"] ?: "minnows",
                 ),
                 authMode = authMode,
+                mailer = mailer,
             )
         }
     }

@@ -80,7 +80,13 @@ data class RatingPointResponse(
 )
 
 @Serializable
-data class SignupRequest(val username: String, val password: String, val displayName: String? = null)
+data class SignupRequest(
+    val username: String,
+    val password: String,
+    val displayName: String? = null,
+    /** Optional; only used to send password reset codes. */
+    val email: String? = null,
+)
 
 @Serializable
 data class LoginRequest(val username: String, val password: String)
@@ -90,10 +96,25 @@ data class LoginRequest(val username: String, val password: String)
 data class AuthResponse(val token: String, val playerId: String, val displayName: String)
 
 @Serializable
-data class ProfileResponse(val playerId: String, val displayName: String)
+data class ProfileResponse(val playerId: String, val displayName: String, val email: String? = null)
 
 @Serializable
 data class UpdateProfileRequest(val displayName: String)
 
 @Serializable
 data class ChangePasswordRequest(val currentPassword: String, val newPassword: String)
+
+/** Set or remove (null or blank) the reset email. Needs the password, since the email can take over the account. */
+@Serializable
+data class UpdateEmailRequest(val email: String?, val currentPassword: String)
+
+/** Ask for a reset code to be emailed to the account's address. */
+@Serializable
+data class ResetRequest(val username: String)
+
+@Serializable
+data class ResetRequestedResponse(val message: String)
+
+/** Set a new password with an emailed code. Logs out every device, then logs this one in. */
+@Serializable
+data class ResetPasswordRequest(val username: String, val code: String, val newPassword: String)

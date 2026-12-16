@@ -142,6 +142,14 @@ object Tokens {
         }
     }
 
+    /** Logs the player out everywhere, e.g. after a password reset. */
+    fun revokeAll(conn: Connection, playerId: String) {
+        conn.prepareStatement("DELETE FROM auth_tokens WHERE player_id = ?").use {
+            it.setString(1, playerId)
+            it.executeUpdate()
+        }
+    }
+
     private fun sha256(token: String): ByteArray = MessageDigest.getInstance("SHA-256").digest(token.toByteArray())
 }
 
@@ -152,10 +160,25 @@ object Accounts {
             it.executeQuery().use { rs -> if (rs.next()) rs.getString(1) else null }
         }
 
-    fun create(conn: Connection, playerId: String, passwordHash: String) {
-        conn.prepareStatement("INSERT INTO accounts (player_id, password_hash) VALUES (?, ?)").use {
+    fun create(conn: Connection, playerId: String, passwordHash: String, email: String? = null) {
+        conn.prepareStatement("INSERT INTO accounts (player_id, password_hash, email) VALUES (?, ?, ?)").use {
             it.setString(1, playerId)
             it.setString(2, passwordHash)
+            it.setString(3, email)
+            it.executeUpdate()
+        }
+    }
+
+    fun email(conn: Connection, playerId: String): String? =
+        conn.prepareStatement("SELECT email FROM accounts WHERE player_id = ?").use {
+            it.setString(1, playerId)
+            it.executeQuery().use { rs -> if (rs.next()) rs.getString(1) else null }
+        }
+
+    fun setEmail(conn: Connection, playerId: String, email: String?) {
+        conn.prepareStatement("UPDATE accounts SET email = ? WHERE player_id = ?").use {
+            it.setString(1, email)
+            it.setString(2, playerId)
             it.executeUpdate()
         }
     }
