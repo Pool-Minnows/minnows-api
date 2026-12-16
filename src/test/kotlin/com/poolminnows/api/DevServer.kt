@@ -16,9 +16,9 @@ fun main() {
     val worker = RatingWorker(db)
     val port = System.getenv("PORT")?.toInt() ?: 8080
 
-    println("minnows-api dev server on http://localhost:$port (embedded Postgres, AUTH_MODE=dev)")
+    println("minnows-api dev server on http://localhost:$port (embedded Postgres, AUTH_MODE=dev, reset emails go to the log)")
     embeddedServer(Netty, port = port) {
-        module(db, worker, AuthMode.DEV)
+        module(db, worker, AuthMode.DEV, mailer = LogMailer()) // reset codes show up in the log
         worker.start(this)
     }.start(wait = true)
 }

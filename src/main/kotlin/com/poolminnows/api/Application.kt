@@ -22,6 +22,7 @@ import io.ktor.server.routing.get
 import io.ktor.server.routing.post
 import io.ktor.server.routing.put
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import io.ktor.server.routing.routing
 import org.slf4j.LoggerFactory
@@ -38,7 +39,7 @@ fun main() {
     val worker = RatingWorker(db)
 
     embeddedServer(Netty, port = config.port) {
-        module(db, worker, config.authMode)
+        module(db, worker, config.authMode, mailer = config.mailer)
         worker.start(this)
     }.start(wait = true)
 }
@@ -55,7 +56,14 @@ private val MAX_CLOCK_SKEW: Duration = Duration.ofMinutes(5)
 private val REPORT_MATCH_WINDOW: Duration = Duration.ofMinutes(30)
 private const val MAX_BATCH = 50
 
-fun Application.module(db: Db, worker: RatingWorker, authMode: AuthMode, throttle: LoginThrottle = LoginThrottle()) {
+fun Application.module(
+    db: Db,
+    worker: RatingWorker,
+    authMode: AuthMode,
+    throttle: LoginThrottle = LoginThrottle(),
+    mailer: Mailer? = null,
+    resetThrottle: ResetThrottle = ResetThrottle(),
+) {
     val log = LoggerFactory.getLogger("com.poolminnows.api")
 
     install(CallLogging)
@@ -110,12 +118,13 @@ fun Application.module(db: Db, worker: RatingWorker, authMode: AuthMode, throttl
             }
             checkPasswordRules(request.password)
             val displayName = validDisplayName(request.displayName, fallback = username)
+            val email = normalizeEmail(request.email)
             val hash = withContext(Dispatchers.Default) { Passwords.hash(request.password) }
             val token = db.transaction { conn ->
                 if (!Players.insert(conn, username, displayName)) {
                     throw ApiError(HttpStatusCode.Conflict, "That username is taken")
                 }
-                Accounts.create(conn, username, hash)
+                Accounts.create(conn, username, hash, email)
                 Tokens.create(conn, username)
             }
             call.respond(HttpStatusCode.Created, AuthResponse(token, username, displayName))
@@ -143,6 +152,47 @@ fun Application.module(db: Db, worker: RatingWorker, authMode: AuthMode, throttl
             call.respond(response)
         }
 
+        // Emails a reset code. The answer is the same whether or not the account exists or has an
+        // email, and the email is sent in the background so the timing doesn't tell either.
+        post("/auth/reset") {
+            val sender = mailer ?: throw ApiError(HttpStatusCode.ServiceUnavailable, "Password reset isn't set up on this server")
+            val username = normalizeUsername(call.receive<ResetRequest>().username)
+            if (!resetThrottle.tryAcquire(username)) {
+                throw ApiError(HttpStatusCode.TooManyRequests, "Too many reset requests. Try again in an hour.")
+            }
+            val toSend = db.transaction { conn ->
+                Accounts.email(conn, username)?.let { email -> email to ResetCodes.create(conn, username) }
+            }
+            if (toSend != null) {
+                val (email, code) = toSend
+                call.application.launch(Dispatchers.IO) {
+                    runCatching { sender.send(email, "Your Minnows reset code", resetEmailText(username, code)) }
+                        .onFailure { log.error("Couldn't send the reset email for {}", username, it) }
+                }
+            }
+            call.respond(
+                HttpStatusCode.Accepted,
+                ResetRequestedResponse("If that account has an email address, we've sent it a code."),
+            )
+        }
+
+        post("/auth/reset/confirm") {
+            val request = call.receive<ResetPasswordRequest>()
+            val username = normalizeUsername(request.username)
+            checkPasswordRules(request.newPassword)
+            // Its own transaction, so a wrong guess is counted even though the request fails.
+            val ok = db.transaction { ResetCodes.consume(it, username, request.code.trim()) }
+            if (!ok) throw ApiError(HttpStatusCode.BadRequest, "That code is wrong or has expired")
+            val hash = withContext(Dispatchers.Default) { Passwords.hash(request.newPassword) }
+            val response = db.transaction { conn ->
+                Accounts.setPassword(conn, username, hash)
+                Tokens.revokeAll(conn, username)
+                AuthResponse(Tokens.create(conn, username), username, Players.displayName(conn, username)!!)
+            }
+            throttle.clear(username)
+            call.respond(response)
+        }
+
         authenticate(PLAYER_AUTH) {
             post("/auth/logout") {
                 call.principal<PlayerPrincipal>()!!.token?.let { token -> db.transaction { Tokens.revoke(it, token) } }
@@ -151,14 +201,25 @@ fun Application.module(db: Db, worker: RatingWorker, authMode: AuthMode, throttl
 
             get("/me") {
                 val me = call.playerId()
-                call.respond(ProfileResponse(me, db.transaction { Players.displayName(it, me) }!!))
+                call.respond(db.transaction { profile(it, me) })
             }
 
             put("/me") {
                 val me = call.playerId()
                 val displayName = validDisplayName(call.receive<UpdateProfileRequest>().displayName, fallback = me)
-                db.transaction { Players.setDisplayName(it, me, displayName) }
-                call.respond(ProfileResponse(me, displayName))
+                call.respond(db.transaction { Players.setDisplayName(it, me, displayName); profile(it, me) })
+            }
+
+            // Needs the password: whoever controls the email can reset the password.
+            put("/me/email") {
+                val me = call.playerId()
+                val request = call.receive<UpdateEmailRequest>()
+                val email = normalizeEmail(request.email)
+                val stored = db.transaction { Accounts.passwordHash(it, me) }
+                    ?: throw ApiError(HttpStatusCode.BadRequest, "This player has no password")
+                val ok = withContext(Dispatchers.Default) { Passwords.verify(request.currentPassword.take(MAX_PASSWORD), stored) }
+                if (!ok) throw ApiError(HttpStatusCode.Forbidden, "Current password is wrong")
+                call.respond(db.transaction { Accounts.setEmail(it, me, email); profile(it, me) })
             }
 
             // Logs out every other device, so a changed password locks out whoever knew the old one.
@@ -291,6 +352,9 @@ fun Application.module(db: Db, worker: RatingWorker, authMode: AuthMode, throttl
         }
     }
 }
+
+private fun profile(conn: java.sql.Connection, playerId: String) =
+    ProfileResponse(playerId, Players.displayName(conn, playerId)!!, Accounts.email(conn, playerId))
 
 private fun ApplicationCall.playerId(): String = principal<PlayerPrincipal>()!!.playerId
 

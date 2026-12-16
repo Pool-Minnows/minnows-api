@@ -11,7 +11,7 @@ object TestDatabase {
     fun clean() {
         dataSource.connection.use {
             it.createStatement().execute(
-                "TRUNCATE auth_tokens, accounts, sessions, rating_changes, player_ratings, match_results, players",
+                "TRUNCATE password_resets, auth_tokens, accounts, sessions, rating_changes, player_ratings, match_results, players",
             )
         }
     }
