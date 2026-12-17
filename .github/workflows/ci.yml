@@ -1,5 +1,5 @@
 # Runs the tests on every pull request and on main. "test" is a required check for merging to main.
-# On main it also publishes ghcr.io/pool-minnows/minnows-api:main, which talos deploys within
+# Every run also builds the Docker image; on main it publishes ghcr.io/pool-minnows/minnows-api:main, which talos deploys within
 # 5 minutes (homelab-k8s: minnows/auto-deploy.yaml).
 name: CI
 
@@ -60,7 +60,18 @@ jobs:
           done
           echo "::error title=tail::$(tail -30 gradle.log | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')"
 
-      # Deploy: only for main, and only once the tests above passed.
+      # The image is built on every run, so a broken image shows up in the PR; only main publishes it.
+      - name: Build image
+        working-directory: minnows-api
+        run: |
+          set -o pipefail
+          image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/minnows-api
+          docker build \
+            --label org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY} \
+            --label org.opencontainers.image.revision=${GITHUB_SHA} \
+            -t "$image:main" -t "$image:sha-${GITHUB_SHA::7}" . 2>&1 | tee image.log
+
+      # Deploy: only for main, and only once the tests and image build above passed.
       - name: Log in to GHCR
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: docker/login-action@v4
@@ -71,11 +82,14 @@ jobs:
 
       - name: Publish image
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          set -o pipefail
+          docker push --all-tags "ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/minnows-api" 2>&1 | tee -a minnows-api/image.log
+
+      # Job logs need a GitHub login to read; annotations are public.
+      - name: Report image errors
+        if: failure()
         working-directory: minnows-api
         run: |
-          image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/minnows-api
-          docker build \
-            --label org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY} \
-            --label org.opencontainers.image.revision=${GITHUB_SHA} \
-            -t "$image:main" -t "$image:sha-${GITHUB_SHA::7}" .
-          docker push --all-tags "$image"
+          [ -f image.log ] || exit 0
+          grep -iE 'error' image.log | head -10 | while IFS= read -r line; do echo "::error title=image::$line"; done
