@@ -25,6 +25,15 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import io.ktor.server.routing.routing
+import io.ktor.server.sse.SSE
+import io.ktor.server.sse.heartbeat
+import io.ktor.server.sse.sse
+import io.ktor.sse.ServerSentEvent
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlin.time.Duration.Companion.minutes
+import kotlin.time.Duration.Companion.seconds
 import org.slf4j.LoggerFactory
 import java.time.Duration
 import java.time.Instant
@@ -36,10 +45,11 @@ fun main() {
     val dataSource = createDataSource(config.database)
     migrate(dataSource)
     val db = Db(dataSource)
-    val worker = RatingWorker(db)
+    val events = Events()
+    val worker = RatingWorker(db, onRecalculated = events::ratingsChanged)
 
     embeddedServer(Netty, port = config.port) {
-        module(db, worker, config.authMode, mailer = config.mailer)
+        module(db, worker, config.authMode, mailer = config.mailer, events = events)
         worker.start(this)
     }.start(wait = true)
 }
@@ -56,6 +66,12 @@ private val MAX_CLOCK_SKEW: Duration = Duration.ofMinutes(5)
 private val REPORT_MATCH_WINDOW: Duration = Duration.ofMinutes(30)
 private const val MAX_BATCH = 50
 
+/** Keeps idle live streams open through Cloudflare and proxies, which drop silent connections. */
+private val HEARTBEAT = 15.seconds
+
+/** How often a live stream checks its login is still valid (not logged out or reset). */
+private val STREAM_TOKEN_RECHECK = 1.minutes
+
 fun Application.module(
     db: Db,
     worker: RatingWorker,
@@ -63,11 +79,13 @@ fun Application.module(
     throttle: LoginThrottle = LoginThrottle(),
     mailer: Mailer? = null,
     resetThrottle: ResetThrottle = ResetThrottle(),
+    events: Events = Events(),
 ) {
     val log = LoggerFactory.getLogger("com.poolminnows.api")
 
     install(CallLogging)
     install(ContentNegotiation) { json() }
+    install(SSE)
     install(StatusPages) {
         exception<ApiError> { call, e -> call.respond(e.status, ErrorResponse(e.message)) }
         exception<BadRequestException> { call, _ ->
@@ -208,6 +226,7 @@ fun Application.module(
                 val me = call.playerId()
                 val displayName = validDisplayName(call.receive<UpdateProfileRequest>().displayName, fallback = me)
                 call.respond(db.transaction { Players.setDisplayName(it, me, displayName); profile(it, me) })
+                events.ratingsChanged() // the name shows in rankings and in opponents' sessions
             }
 
             // Needs the password: whoever controls the email can reset the password.
@@ -278,6 +297,7 @@ fun Application.module(
                         Results.insert(conn, me, request.opponentId, request.myGames, request.opponentGames, playedAt)
                     }
                 }
+                events.resultsChanged(me, request.opponentId)
                 if (result.status == ResultStatus.CONFIRMED) {
                     worker.requestRecalculation()
                     call.respond(HttpStatusCode.OK, result)
@@ -298,25 +318,31 @@ fun Application.module(
 
             post("/results/{id}/confirm") {
                 val result = call.resolveAsOpponent(db, listOf(call.parameters["id"]), ResultStatus.CONFIRMED).single()
+                events.resultsChanged(result.opponent, result.submittedBy)
                 worker.requestRecalculation()
                 call.respond(result)
             }
 
             post("/results/{id}/dispute") {
-                call.respond(call.resolveAsOpponent(db, listOf(call.parameters["id"]), ResultStatus.DISPUTED).single())
+                val result = call.resolveAsOpponent(db, listOf(call.parameters["id"]), ResultStatus.DISPUTED).single()
+                events.resultsChanged(result.opponent, result.submittedBy)
+                call.respond(result)
             }
 
             // Several at once, e.g. "Sam reported 3 games: confirm all". All or nothing.
             post("/results/confirm") {
                 val ids = call.receive<ResolveResultsRequest>().resultIds
                 val results = call.resolveAsOpponent(db, ids, ResultStatus.CONFIRMED)
+                events.resultsChanged(call.playerId(), *results.map { it.submittedBy }.toTypedArray())
                 worker.requestRecalculation()
                 call.respond(results)
             }
 
             post("/results/dispute") {
                 val ids = call.receive<ResolveResultsRequest>().resultIds
-                call.respond(call.resolveAsOpponent(db, ids, ResultStatus.DISPUTED))
+                val results = call.resolveAsOpponent(db, ids, ResultStatus.DISPUTED)
+                events.resultsChanged(call.playerId(), *results.map { it.submittedBy }.toTypedArray())
+                call.respond(results)
             }
 
             get("/players/{id}") {
@@ -343,6 +369,29 @@ fun Application.module(
                     Ratings.sessions(conn, id, limit)
                 }
                 call.respond(sessions)
+            }
+
+            // Live updates: Server-Sent Events naming what changed ("results" or "ratings"),
+            // for the app to re-fetch. "hello" comes first, once the stream is listening:
+            // re-fetch everything then, since events sent while disconnected were missed.
+            sse("/events") {
+                val principal = call.principal<PlayerPrincipal>()!!
+                heartbeat {
+                    period = HEARTBEAT
+                    event = ServerSentEvent(comments = "heartbeat")
+                }
+                coroutineScope {
+                    val stream = launch {
+                        events.forPlayer(principal.playerId, onSubscribed = { send(ServerSentEvent("connected", event = "hello")) })
+                            .collect { send(ServerSentEvent(it.type.wireName, event = it.type.wireName)) }
+                    }
+                    // Ends the stream once its login stops working; the app then gets a 401 when it reconnects.
+                    val token = principal.token ?: return@coroutineScope
+                    while (stream.isActive) {
+                        delay(STREAM_TOKEN_RECHECK)
+                        if (db.transaction { Tokens.playerFor(it, token) } == null) stream.cancel()
+                    }
+                }
             }
 
             get("/leaderboard") {

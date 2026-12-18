@@ -20,6 +20,7 @@ dependencies {
     implementation(libs.ktor.server.status.pages)
     implementation(libs.ktor.server.auth)
     implementation(libs.ktor.server.call.logging)
+    implementation(libs.ktor.server.sse) // live updates
     implementation(libs.ktor.serialization.json)
     implementation(libs.coroutines.core)
 
