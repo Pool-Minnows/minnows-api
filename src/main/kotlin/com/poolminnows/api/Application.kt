@@ -262,6 +262,9 @@ fun Application.module(
             // Submit a result. It stays PENDING until the opponent confirms it, unless the
             // opponent already reported the same game: then both reports agree and it's
             // CONFIRMED on the spot (200 instead of 201).
+            //
+            // One game at a time: while a result between the two is unanswered, neither can
+            // report another (409), except the opponent agreeing with it, which confirms it.
             post("/results") {
                 val me = call.playerId()
                 val request = call.receive<SubmitResultRequest>()
@@ -287,14 +290,22 @@ fun Application.module(
                         throw ApiError(HttpStatusCode.NotFound, "Unknown opponent")
                     }
                     Players.lockPair(conn, me, request.opponentId)
-                    val theirReport = Results.findMatchingReport(
-                        conn, me, request.opponentId, request.myGames, request.opponentGames, playedAt, REPORT_MATCH_WINDOW,
-                    )
-                    if (theirReport != null) {
-                        Results.resolve(conn, UUID.fromString(theirReport.id), ResultStatus.CONFIRMED)
-                        theirReport.copy(status = ResultStatus.CONFIRMED)
-                    } else {
-                        Results.insert(conn, me, request.opponentId, request.myGames, request.opponentGames, playedAt)
+                    val pending = Results.pendingBetween(conn, me, request.opponentId)
+                    pending.firstOrNull { it.submittedBy == me }?.let { mine ->
+                        throw ApiError(HttpStatusCode.Conflict, "Waiting for ${mine.opponentName} to confirm your last game")
+                    }
+                    val theirs = pending.firstOrNull()
+                    when {
+                        theirs == null ->
+                            Results.insert(conn, me, request.opponentId, request.myGames, request.opponentGames, playedAt)
+                        theirs.agreesWith(request, playedAt) -> {
+                            Results.resolve(conn, UUID.fromString(theirs.id), ResultStatus.CONFIRMED)
+                            theirs.copy(status = ResultStatus.CONFIRMED)
+                        }
+                        else -> throw ApiError(
+                            HttpStatusCode.Conflict,
+                            "${theirs.submittedByName} ${theirs.claim()}. Confirm or dispute it first.",
+                        )
                     }
                 }
                 events.resultsChanged(me, request.opponentId)
@@ -404,6 +415,18 @@ fun Application.module(
 
 private fun profile(conn: java.sql.Connection, playerId: String) =
     ProfileResponse(playerId, Players.displayName(conn, playerId)!!, Accounts.email(conn, playerId))
+
+/** [this] is the opponent's report; does [request] describe the same game from the other side? */
+private fun ResultResponse.agreesWith(request: SubmitResultRequest, playedAt: Instant): Boolean =
+    submitterGames == request.opponentGames && opponentGames == request.myGames &&
+        Duration.between(Instant.parse(this.playedAt), playedAt).abs() <= REPORT_MATCH_WINDOW
+
+/** The opponent's report as the other player would hear it, e.g. "says they won the last game". */
+private fun ResultResponse.claim(): String = when {
+    submitterGames + opponentGames != 1 -> "reported a $submitterGames–$opponentGames result against you"
+    submitterGames == 1 -> "says they won the last game"
+    else -> "says you won the last game"
+}
 
 private fun ApplicationCall.playerId(): String = principal<PlayerPrincipal>()!!.playerId
 
