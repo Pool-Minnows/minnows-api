@@ -13,12 +13,13 @@ fun main() {
     val dataSource = postgres.postgresDatabase
     migrate(dataSource)
     val db = Db(dataSource)
-    val worker = RatingWorker(db)
+    val events = Events()
+    val worker = RatingWorker(db, onRecalculated = events::ratingsChanged)
     val port = System.getenv("PORT")?.toInt() ?: 8080
 
     println("minnows-api dev server on http://localhost:$port (embedded Postgres, AUTH_MODE=dev, reset emails go to the log)")
     embeddedServer(Netty, port = port) {
-        module(db, worker, AuthMode.DEV, mailer = LogMailer()) // reset codes show up in the log
+        module(db, worker, AuthMode.DEV, mailer = LogMailer(), events = events) // reset codes show up in the log
         worker.start(this)
     }.start(wait = true)
 }

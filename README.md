@@ -94,6 +94,23 @@ All except `/health`, `/auth/signup`, `/auth/login` and `/auth/reset*` need auth
 | GET | `/players/{id}/history` | Rating before/after each confirmed result |
 | GET | `/players/{id}/sessions` | Sessions, newest first, from that player's side, with the session's `ratingChange` |
 | GET | `/leaderboard?limit=50` | Rated players, highest first |
+| GET | `/events` | Live updates (Server-Sent Events); see below |
+
+### Live updates
+
+`GET /events` is a Server-Sent Events stream that says *what changed*, never the data
+itself; the app re-fetches with the endpoints above.
+
+- `hello`: the stream is listening. Re-fetch everything, since anything that changed while
+  you were disconnected was missed.
+- `results`: your pending results changed (someone reported a game against you, or
+  confirmed or disputed one of yours).
+- `ratings`: ratings were recalculated or someone changed their name. Re-fetch the
+  leaderboard and your own standing, history and sessions.
+
+A comment line is sent every 15 seconds so proxies (Cloudflare) keep the connection open.
+The stream ends within a minute of its token being revoked. Events are fanned out in
+memory, which only works with a single API replica.
 
 ## CI
 

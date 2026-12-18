@@ -18,6 +18,8 @@ import org.slf4j.LoggerFactory
 class RatingWorker(
     private val db: Db,
     private val replayer: RatingReplayer = RatingReplayer(),
+    /** Told after every replay, so live clients can re-fetch ratings. */
+    private val onRecalculated: () -> Unit = {},
 ) {
     private val log = LoggerFactory.getLogger(RatingWorker::class.java)
     private val requests = Channel<Unit>(Channel.CONFLATED)
@@ -51,5 +53,6 @@ class RatingWorker(
             Ratings.replaceAll(conn, replayer.replay(results))
             log.info("Recalculated ratings from {} confirmed results", results.size)
         }
+        onRecalculated()
     }
 }
