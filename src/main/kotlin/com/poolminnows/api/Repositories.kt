@@ -7,7 +7,6 @@ import com.poolminnows.rating.Standings
 import java.sql.Connection
 import java.sql.ResultSet
 import java.sql.Timestamp
-import java.time.Duration
 import java.time.Instant
 import java.util.UUID
 
@@ -114,38 +113,22 @@ object Results {
             it.executeQuery().use { rs -> if (rs.next()) rs.toResult() else null }
         }
 
-    /**
-     * The opponent's own pending report of the same game, if they made one:
-     * submitted by [opponent] against [me], with the mirror-image score, played
-     * within [window] of [playedAt]. Oldest first, so a run of games pairs up in order.
-     */
-    fun findMatchingReport(
-        conn: Connection,
-        me: String,
-        opponent: String,
-        myGames: Int,
-        opponentGames: Int,
-        playedAt: Instant,
-        window: Duration,
-    ): ResultResponse? =
+    /** Unanswered results between two players, either way round, locked for this transaction. */
+    fun pendingBetween(conn: Connection, a: String, b: String): List<ResultResponse> =
         conn.prepareStatement(
             """
             $SELECT
-            WHERE r.submitted_by = ? AND r.opponent = ? AND r.status = 'PENDING'
-              AND r.submitter_games = ? AND r.opponent_games = ?
-              AND r.played_at BETWEEN ? AND ?
+            WHERE r.status = 'PENDING'
+              AND ((r.submitted_by = ? AND r.opponent = ?) OR (r.submitted_by = ? AND r.opponent = ?))
             ORDER BY r.played_at, r.created_at
-            LIMIT 1
             FOR UPDATE OF r
             """,
         ).use {
-            it.setString(1, opponent)
-            it.setString(2, me)
-            it.setInt(3, opponentGames)
-            it.setInt(4, myGames)
-            it.setTimestamp(5, Timestamp.from(playedAt.minus(window)))
-            it.setTimestamp(6, Timestamp.from(playedAt.plus(window)))
-            it.executeQuery().use { rs -> if (rs.next()) rs.toResult() else null }
+            it.setString(1, a)
+            it.setString(2, b)
+            it.setString(3, b)
+            it.setString(4, a)
+            it.executeQuery().use { rs -> buildList { while (rs.next()) add(rs.toResult()) } }
         }
 
     fun resolve(conn: Connection, id: UUID, status: ResultStatus) {

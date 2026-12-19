@@ -150,13 +150,12 @@ class ApiTest {
         val tuesday = Instant.now().minus(3, ChronoUnit.DAYS)
         val wednesday = Instant.now().minus(2, ChronoUnit.DAYS)
 
+        // Wednesday's result is reported, confirmed and rated first...
         val wed = client.submit("sam", "alex", 7, 2, playedAt = wednesday).body<ResultResponse>()
-        val tue = client.submit("alex", "sam", 1, 0, playedAt = tuesday).body<ResultResponse>()
-
-        // Wednesday's result is confirmed and rated first...
         client.confirm("alex", wed.id)
         worker.recalculateNow()
         // ...then Tuesday's arrives late.
+        val tue = client.submit("alex", "sam", 1, 0, playedAt = tuesday).body<ResultResponse>()
         client.confirm("sam", tue.id)
         worker.recalculateNow()
 
@@ -225,22 +224,47 @@ class ApiTest {
         assertEquals(1, client.standing("sam").gamesPlayed)
     }
 
-    @Test
-    fun `conflicting reports are left for the players to sort out`() = apiTest { client ->
-        client.register("alex")
-        client.submit("sam", "alex", 1, 0)
-        // Alex also claims the win.
-        assertEquals(HttpStatusCode.Created, client.submit("alex", "sam", 1, 0).status)
+    private suspend fun HttpResponse.error(): String = body<ErrorResponse>().error
 
-        assertEquals(1, client.awaiting("sam").size)
-        assertEquals(1, client.awaiting("alex").size)
+    @Test
+    fun `one game at a time, no new report until the last one is answered`() = apiTest { client ->
+        client.register("alex")
+        client.register("jo")
+        val first = client.submit("sam", "alex", 1, 0).body<ResultResponse>()
+
+        val again = client.submit("sam", "alex", 1, 0, hourAgo.plus(10, ChronoUnit.MINUTES))
+        assertEquals(HttpStatusCode.Conflict, again.status)
+        assertEquals("Waiting for alex to confirm your last game", again.error())
+        // Other opponents aren't held up.
+        assertEquals(HttpStatusCode.Created, client.submit("sam", "jo", 1, 0).status)
+
+        client.confirm("alex", first.id)
+        assertEquals(HttpStatusCode.Created, client.submit("sam", "alex", 1, 0, hourAgo.plus(10, ChronoUnit.MINUTES)).status)
     }
 
     @Test
-    fun `reports too far apart in time are not matched`() = apiTest { client ->
+    fun `a conflicting claim is refused until the last game is settled`() = apiTest { client ->
+        client.register("alex")
+        val samsClaim = client.submit("sam", "alex", 1, 0).body<ResultResponse>()
+
+        // Alex also claims the win.
+        val conflict = client.submit("alex", "sam", 1, 0)
+        assertEquals(HttpStatusCode.Conflict, conflict.status)
+        assertEquals("sam says they won the last game. Confirm or dispute it first.", conflict.error())
+        assertEquals(1, client.awaiting("alex").size)
+        assertEquals(emptyList(), client.awaiting("sam"))
+
+        client.post("/results/${samsClaim.id}/dispute") { header("X-Player-Id", "alex") }
+        assertEquals(HttpStatusCode.Created, client.submit("alex", "sam", 1, 0).status)
+    }
+
+    @Test
+    fun `the same outcome reported much later is not taken as the same game`() = apiTest { client ->
         client.register("alex")
         client.submit("sam", "alex", 1, 0, playedAt = hourAgo.minus(2, ChronoUnit.HOURS))
-        assertEquals(HttpStatusCode.Created, client.submit("alex", "sam", 0, 1, playedAt = hourAgo).status)
+        val late = client.submit("alex", "sam", 0, 1, playedAt = hourAgo)
+        assertEquals(HttpStatusCode.Conflict, late.status)
+        assertEquals("sam says they won the last game. Confirm or dispute it first.", late.error())
     }
 
     @Test
@@ -282,8 +306,9 @@ class ApiTest {
     fun `confirm several at once, all or nothing`() = apiTest { client ->
         client.register("alex")
         client.register("jo")
+        // Several unanswered games against one opponent: only possible from before one-game-at-a-time.
         val g1 = client.submit("sam", "alex", 1, 0).body<ResultResponse>()
-        val g2 = client.submit("sam", "alex", 0, 1, hourAgo.plus(10, ChronoUnit.MINUTES)).body<ResultResponse>()
+        val g2 = db.transaction { Results.insert(it, "sam", "alex", 0, 1, hourAgo.plus(10, ChronoUnit.MINUTES)) }
         val joGame = client.submit("sam", "jo", 1, 0).body<ResultResponse>()
 
         // Alex can't confirm Jo's game, so nothing in the batch is confirmed.

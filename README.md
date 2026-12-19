@@ -8,6 +8,10 @@ calculates official ratings with [rating-engine](https://github.com/Pool-Minnows
 1. A player submits a result (`POST /results`). It is `PENDING`, unless the opponent already
    reported the same game (mirror-image score, played within 30 minutes): then the two reports
    agree and it is `CONFIRMED` immediately. Clients send every game as a single game.
+
+   **One game at a time:** while a result between two players is unanswered, neither can report
+   another (409). The submitter is told they're waiting; the opponent can only report the same
+   outcome (which confirms it) or must confirm or dispute it first. Other opponents aren't affected.
 2. The opponent confirms (`POST /results/{id}/confirm`) or disputes it (`POST /results/{id}/dispute`).
    Only the opponent can do either. Disputed results never count.
 3. A confirmation wakes the rating worker, which replays **every confirmed result in played order**
@@ -83,7 +87,7 @@ All except `/health`, `/auth/signup`, `/auth/login` and `/auth/reset*` need auth
 | PUT | `/me/email` | `{email, currentPassword}`; a blank or null email removes it |
 | PUT | `/me` | Change the display name: `{displayName}` (at most 40 characters) |
 | POST | `/me/password` | `{currentPassword, newPassword}`; logs out other devices |
-| POST | `/results` | Submit `{opponentId, myGames, opponentGames, playedAt}` (ISO-8601). A single game is `1`–`0`. 201 if pending, 200 if it matched the opponent's report |
+| POST | `/results` | Submit `{opponentId, myGames, opponentGames, playedAt}` (ISO-8601). A single game is `1`–`0`. 201 if pending, 200 if it matched the opponent's report. 409 while a result between the two is unanswered (one game at a time) |
 | GET | `/results/awaiting-me` | Pending results you need to confirm or dispute |
 | GET | `/results/submitted` | Pending results you submitted |
 | POST | `/results/{id}/confirm` | Opponent confirms |
